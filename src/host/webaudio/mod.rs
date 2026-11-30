@@ -70,8 +70,12 @@ pub struct Stream {
     config: StreamConfig,
     #[cfg(not(target_feature = "atomics"))]
     ctx: Arc<AudioContext>,
+    /// The lookahead tick that renders and schedules buffers ahead of the audio clock, and the
+    /// interval id that drives it (cleared on drop).
     #[cfg(not(target_feature = "atomics"))]
-    on_ended_closures: Vec<ClosureHandle>,
+    tick_closure: Arc<RwLock<Option<Closure<dyn FnMut()>>>>,
+    #[cfg(not(target_feature = "atomics"))]
+    interval: std::cell::Cell<Option<i32>>,
     #[cfg(not(target_feature = "atomics"))]
     is_started: Arc<AtomicBool>,
 
@@ -109,9 +113,14 @@ const SUPPORTED_SAMPLE_FORMAT: SampleFormat = SampleFormat::F32;
 
 const DEFAULT_BUFFER_SIZE: usize = 2048;
 
-// Minimum initial timer delay mandated by the HTML spec.
-// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timers
-const INITIAL_TIMEOUT_MS: i32 = 4;
+/// How many buffers the lookahead scheduler keeps scheduled ahead of the audio clock. Audio
+/// renders on the page's main thread; when a frame of the page's own work delays a tick, the
+/// ring absorbs it and playback continues instead of dropping out.
+const LOOKAHEAD_BUFFERS: f64 = 3.0;
+
+/// The most buffers one tick may render, so catching up after a long stall (a background tab,
+/// a frozen page) shares the main thread with the page instead of starving it.
+const MAX_BUFFERS_PER_TICK: usize = 4;
 
 impl Host {
     pub fn new() -> Result<Self, Error> {
@@ -362,9 +371,6 @@ impl DeviceTrait for Device {
         #[allow(clippy::arc_with_non_send_sync)]
         let ctx = Arc::new(ctx);
 
-        // A container for managing the lifecycle of the audio callbacks.
-        let mut on_ended_closures: Vec<ClosureHandle> = Vec::new();
-
         // A cursor keeping track of the current time at which new frames should be scheduled.
         let time = Arc::new(RwLock::new(0f64));
 
@@ -379,10 +385,13 @@ impl DeviceTrait for Device {
         #[cfg(target_feature = "atomics")]
         let current_time_bits = Arc::new(AtomicU64::new(ctx.current_time().to_bits()));
 
-        // Create a set of closures / callbacks which will continuously fetch and schedule sample
-        // playback. Starting with two workers, e.g. a front and back buffer so that audio frames
-        // can be fetched in the background.
-        for _i in 0..2 {
+        // The lookahead tick: render and schedule buffers ahead of the audio clock, so a busy
+        // main thread delays a refill instead of punching a hole in the playback. One
+        // AudioBufferSourceNode per buffer, its own AudioBuffer (never mutated in flight).
+        #[allow(clippy::arc_with_non_send_sync)]
+        let tick_closure: ClosureHandle = Arc::new(RwLock::new(None));
+        let tick_handle = tick_closure.clone();
+        {
             let data_callback_handle = data_callback.clone();
             let error_callback_handle = error_callback.clone();
             let ctx_handle = ctx.clone();
@@ -391,7 +400,8 @@ impl DeviceTrait for Device {
             #[cfg(target_feature = "atomics")]
             let current_time_bits_handle = current_time_bits.clone();
 
-            // A set of temporary buffers to be used for intermediate sample transformation steps.
+            // Scratch for one buffer: interleaved samples as the callback writes them, and
+            // one channel's worth while deinterleaving into the AudioBuffer.
             let mut temporary_buffer = vec![f32::EQUILIBRIUM; buffer_size_samples];
             let mut temporary_channel_buffer = vec![f32::EQUILIBRIUM; buffer_size_frames];
 
@@ -405,26 +415,13 @@ impl DeviceTrait for Device {
                 temporary_channel_array_view = js_sys::Float32Array::new(&temporary_channel_array);
             }
 
-            // Create a webaudio buffer which will be reused to avoid allocations.
-            let ctx_buffer = ctx
-                .create_buffer(
-                    config.channels as u32,
-                    buffer_size_frames as u32,
-                    config.sample_rate as f32,
-                )
-                .map_err(|_| {
-                    Error::with_message(
-                        ErrorKind::UnsupportedConfig,
-                        "Failed to create audio buffer",
-                    )
-                })?;
+            let (channels, frames, rate) = (
+                config.channels as u32,
+                buffer_size_frames as u32,
+                config.sample_rate as f32,
+            );
 
-            // A self reference to this closure for passing to future audio event calls.
-            #[allow(clippy::arc_with_non_send_sync)]
-            let on_ended_closure: ClosureHandle = Arc::new(RwLock::new(None));
-            let on_ended_closure_handle = on_ended_closure.clone();
-
-            on_ended_closure
+            tick_handle
                 .write()
                 .unwrap()
                 .replace(Closure::wrap(Box::new(move || {
@@ -434,202 +431,194 @@ impl DeviceTrait for Device {
                     #[cfg(target_feature = "atomics")]
                     current_time_bits_handle.store(now.to_bits(), Ordering::Relaxed);
 
-                    let time_at_start_of_buffer = {
-                        let time_at_start_of_buffer = time_handle
-                            .read()
-                            .expect("Unable to get a read lock on the time cursor");
-                        // Synchronise first buffer as necessary (eg. keep the time value
-                        // referenced to the context clock).
-                        if *time_at_start_of_buffer > 0.0 {
-                            *time_at_start_of_buffer
-                        } else {
-                            // Schedule the first buffer far enough ahead for the browser's
-                            // internal audio pipeline (baseLatency) plus one full buffer of
-                            // data, so playback starts underrun-free at any buffer size.
-                            now + base_latency_secs + buffer_time_step_secs
-                        }
-                    };
-
-                    // Populate the sample data into an interleaved temporary buffer.
-                    {
-                        temporary_buffer.fill(f32::EQUILIBRIUM);
-                        let len = temporary_buffer.len();
-                        let data = temporary_buffer.as_mut_ptr() as *mut ();
-                        let mut data = unsafe { Data::from_parts(data, len, sample_format) };
-                        match data_callback_handle.lock() {
-                            Ok(mut data_callback) => {
-                                // outputLatency can change at runtime, so read it each callback.
-                                let output_latency_secs = js_sys::Reflect::get(
-                                    ctx_handle.as_ref(),
-                                    &JsValue::from("outputLatency"),
-                                )
-                                .ok()
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                                let total_hw_latency_secs = {
-                                    let sum = base_latency_secs + output_latency_secs;
-                                    if sum.is_finite() {
-                                        sum.max(0.0)
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                let callback = StreamInstant::from_secs_f64(now);
-                                let playback = StreamInstant::from_secs_f64(
-                                    time_at_start_of_buffer + total_hw_latency_secs,
-                                );
-                                let timestamp = OutputStreamTimestamp { callback, playback };
-                                let info = OutputCallbackInfo { timestamp };
-                                (data_callback.deref_mut())(&mut data, &info);
+                    // Refill the ring up to LOOKAHEAD_BUFFERS ahead of the clock, a few
+                    // buffers per tick at most so a catch-up cannot starve the page.
+                    let target = now + LOOKAHEAD_BUFFERS * buffer_time_step_secs;
+                    for _ in 0..MAX_BUFFERS_PER_TICK {
+                        let when = {
+                            let mut cursor = time_handle
+                                .write()
+                                .expect("Unable to lock the time cursor");
+                            // The first tick starts underrun-free: the browser's internal
+                            // pipeline latency (baseLatency) plus two buffers of data.
+                            if *cursor <= 0.0 {
+                                *cursor = now + base_latency_secs + 2.0 * buffer_time_step_secs;
                             }
+                            if *cursor >= target {
+                                break;
+                            }
+                            *cursor
+                        };
+
+                        // Populate the sample data into an interleaved temporary buffer.
+                        {
+                            temporary_buffer.fill(f32::EQUILIBRIUM);
+                            let len = temporary_buffer.len();
+                            let data = temporary_buffer.as_mut_ptr() as *mut ();
+                            let mut data = unsafe { Data::from_parts(data, len, sample_format) };
+                            match data_callback_handle.lock() {
+                                Ok(mut data_callback) => {
+                                    // outputLatency can change at runtime, so read it each callback.
+                                    let output_latency_secs = js_sys::Reflect::get(
+                                        ctx_handle.as_ref(),
+                                        &JsValue::from("outputLatency"),
+                                    )
+                                    .ok()
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                    let total_hw_latency_secs = {
+                                        let sum = base_latency_secs + output_latency_secs;
+                                        if sum.is_finite() {
+                                            sum.max(0.0)
+                                        } else {
+                                            0.0
+                                        }
+                                    };
+                                    let callback = StreamInstant::from_secs_f64(now);
+                                    let playback =
+                                        StreamInstant::from_secs_f64(when + total_hw_latency_secs);
+                                    let timestamp = OutputStreamTimestamp { callback, playback };
+                                    let info = OutputCallbackInfo { timestamp };
+                                    (data_callback.deref_mut())(&mut data, &info);
+                                }
+                                Err(_) => {
+                                    (error_callback_handle
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()))(
+                                        Error::with_message(
+                                            ErrorKind::StreamInvalidated,
+                                            "Stream lock poisoned",
+                                        ),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Deinterleave the sample data into the buffer this slot will play.
+                        // We do not reference the audio context buffer directly e.g. getChannelData.
+                        // As wasm-bindgen only gives us a copy, not a direct reference.
+                        let buffer = match ctx_handle.create_buffer(channels, frames, rate) {
+                            Ok(b) => b,
                             Err(_) => {
                                 (error_callback_handle
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner()))(
                                     Error::with_message(
                                         ErrorKind::StreamInvalidated,
-                                        "Stream lock poisoned",
+                                        "Failed to create audio buffer",
                                     ),
                                 );
                                 return;
                             }
-                        }
-                    }
+                        };
+                        for channel in 0..n_channels {
+                            for i in 0..buffer_size_frames {
+                                temporary_channel_buffer[i] =
+                                    temporary_buffer[n_channels * i + channel];
+                            }
 
-                    // Deinterleave the sample data and copy into the audio context buffer.
-                    // We do not reference the audio context buffer directly e.g. getChannelData.
-                    // As wasm-bindgen only gives us a copy, not a direct reference.
-                    for channel in 0..n_channels {
-                        for i in 0..buffer_size_frames {
-                            temporary_channel_buffer[i] =
-                                temporary_buffer[n_channels * i + channel];
-                        }
-
-                        #[cfg(not(target_feature = "atomics"))]
-                        {
-                            if ctx_buffer
-                                .copy_to_channel(&temporary_channel_buffer, channel as i32)
-                                .is_err()
+                            #[cfg(not(target_feature = "atomics"))]
                             {
+                                if buffer
+                                    .copy_to_channel(&temporary_channel_buffer, channel as i32)
+                                    .is_err()
+                                {
+                                    (error_callback_handle
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()))(
+                                        Error::with_message(
+                                            ErrorKind::StreamInvalidated,
+                                            "Failed to copy audio data",
+                                        ),
+                                    );
+                                    return;
+                                }
+                            }
+
+                            // copyToChannel cannot be directly copied into from a SharedArrayBuffer,
+                            // which WASM memory is backed by if the 'atomics' flag is enabled.
+                            // This workaround copies the data into an intermediary buffer first.
+                            // There's a chance browsers may eventually relax that requirement.
+                            // See this issue: https://github.com/WebAudio/web-audio-api/issues/2565
+                            #[cfg(target_feature = "atomics")]
+                            {
+                                temporary_channel_array_view.copy_from(&temporary_channel_buffer);
+                                if buffer
+                                    .unchecked_ref::<ExternalArrayAudioBuffer>()
+                                    .copy_to_channel(&temporary_channel_array_view, channel as i32)
+                                    .is_err()
+                                {
+                                    (error_callback_handle
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()))(
+                                        Error::with_message(
+                                            ErrorKind::StreamInvalidated,
+                                            "Failed to copy audio data",
+                                        ),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
+                        // One source per slot, scheduled at its own time, playing its own buffer.
+                        let source = match ctx_handle.create_buffer_source() {
+                            Ok(s) => s,
+                            Err(_) => {
+                                // create_buffer_source is documented not to throw; defensive only.
                                 (error_callback_handle
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner()))(
                                     Error::with_message(
                                         ErrorKind::StreamInvalidated,
-                                        "Failed to copy audio data",
+                                        "Failed to create audio buffer source",
                                     ),
                                 );
                                 return;
                             }
-                        }
-
-                        // copyToChannel cannot be directly copied into from a SharedArrayBuffer,
-                        // which WASM memory is backed by if the 'atomics' flag is enabled.
-                        // This workaround copies the data into an intermediary buffer first.
-                        // There's a chance browsers may eventually relax that requirement.
-                        // See this issue: https://github.com/WebAudio/web-audio-api/issues/2565
-                        #[cfg(target_feature = "atomics")]
+                        };
+                        source.set_buffer(Some(&buffer));
+                        if source
+                            .connect_with_audio_node(&ctx_handle.destination())
+                            .is_err()
                         {
-                            temporary_channel_array_view.copy_from(&temporary_channel_buffer);
-                            if ctx_buffer
-                                .unchecked_ref::<ExternalArrayAudioBuffer>()
-                                .copy_to_channel(&temporary_channel_array_view, channel as i32)
-                                .is_err()
-                            {
-                                (error_callback_handle
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()))(
-                                    Error::with_message(
-                                        ErrorKind::StreamInvalidated,
-                                        "Failed to copy audio data",
-                                    ),
-                                );
-                                return;
-                            }
-                        }
-                    }
-
-                    // Create an AudioBufferSourceNode, schedule it to playback the reused buffer
-                    // in the future.
-                    let source = match ctx_handle.create_buffer_source() {
-                        Ok(s) => s,
-                        Err(_) => {
-                            // create_buffer_source is documented not to throw; defensive only.
                             (error_callback_handle
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()))(
                                 Error::with_message(
                                     ErrorKind::StreamInvalidated,
-                                    "Failed to create audio buffer source",
+                                    "Failed to connect audio node",
                                 ),
                             );
                             return;
                         }
-                    };
-                    source.set_buffer(Some(&ctx_buffer));
-                    if source
-                        .connect_with_audio_node(&ctx_handle.destination())
-                        .is_err()
-                    {
-                        (error_callback_handle
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()))(
-                            Error::with_message(
-                                ErrorKind::StreamInvalidated,
-                                "Failed to connect audio node",
-                            ),
-                        );
-                        return;
-                    }
-                    if source
-                        .add_event_listener_with_callback(
-                            "ended",
-                            on_ended_closure_handle
-                                .read()
-                                .unwrap()
-                                .as_ref()
-                                .unwrap()
-                                .as_ref()
-                                .unchecked_ref(),
-                        )
-                        .is_err()
-                    {
-                        // addEventListener is documented not to throw; defensive only.
-                        (error_callback_handle
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()))(
-                            Error::with_message(
-                                ErrorKind::StreamInvalidated,
-                                "Failed to register audio event listener",
-                            ),
-                        );
-                        return;
-                    }
-                    if source.start_with_when(time_at_start_of_buffer).is_err() {
-                        // InvalidStateError (already started) is the expected failure mode.
-                        (error_callback_handle
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()))(
-                            Error::with_message(
-                                ErrorKind::StreamInvalidated,
-                                "Failed to start audio buffer source",
-                            ),
-                        );
-                        return;
-                    }
+                        if source.start_with_when(when).is_err() {
+                            (error_callback_handle
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()))(
+                                Error::with_message(
+                                    ErrorKind::StreamInvalidated,
+                                    "Failed to start audio buffer source",
+                                ),
+                            );
+                            return;
+                        }
 
-                    // Keep track of when the next buffer worth of samples should be played.
-                    *time_handle.write().unwrap() = time_at_start_of_buffer + buffer_time_step_secs;
+                        // Keep track of when the next buffer worth of samples should be played.
+                        *time_handle
+                            .write()
+                            .expect("Unable to lock the time cursor") = when + buffer_time_step_secs;
+                    }
                 }) as Box<dyn FnMut()>));
-
-            on_ended_closures.push(on_ended_closure);
         }
 
         #[cfg(not(target_feature = "atomics"))]
         {
             Ok(Self::Stream {
                 ctx,
-                on_ended_closures,
+                tick_closure,
+                interval: std::cell::Cell::new(None),
                 config,
                 buffer_size_frames,
                 is_started,
@@ -643,6 +632,7 @@ impl DeviceTrait for Device {
             wasm_bindgen_futures::spawn_local(async move {
                 let window = web_sys::window().unwrap();
                 let mut started = false;
+                let mut interval: Option<i32> = None;
                 while let Some(cmd) = command_rx.next().await {
                     match cmd {
                         Command::Play => {
@@ -655,12 +645,12 @@ impl DeviceTrait for Device {
                                 );
                             } else if !started {
                                 started = true;
-                                schedule_initial_timeouts(
+                                interval = Some(start_lookahead_interval(
                                     &window,
-                                    &on_ended_closures,
+                                    &tick_closure,
                                     buffer_size_frames,
                                     config.sample_rate,
-                                );
+                                ));
                             }
                         }
                         Command::Pause => {
@@ -675,7 +665,10 @@ impl DeviceTrait for Device {
                         }
                     }
                 }
-                // Stream dropped: close the AudioContext on the main thread.
+                // Stream dropped: stop the tick and close the AudioContext on the main thread.
+                if let Some(id) = interval {
+                    let _ = window.clear_interval_with_handle(id);
+                }
                 let _ = ctx.close();
             });
             Ok(Self::Stream {
@@ -704,7 +697,7 @@ impl StreamTrait for Stream {
             let window = web_sys::window().unwrap();
             match self.ctx.resume() {
                 Ok(_) => {
-                    // Only schedule the initial timeouts once.
+                    // Only start the lookahead tick once.
                     if self
                         .is_started
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -712,12 +705,13 @@ impl StreamTrait for Stream {
                     {
                         return Ok(());
                     }
-                    schedule_initial_timeouts(
+                    let id = start_lookahead_interval(
                         &window,
-                        &self.on_ended_closures,
+                        &self.tick_closure,
                         self.buffer_size_frames,
                         self.config.sample_rate,
                     );
+                    self.interval.set(Some(id));
                     Ok(())
                 }
                 Err(_) => Err(Error::with_message(
@@ -768,10 +762,15 @@ impl StreamTrait for Stream {
     }
 }
 
-// Without atomics: close the AudioContext synchronously on drop.
+// Without atomics: stop the tick and close the AudioContext synchronously on drop.
 #[cfg(not(target_feature = "atomics"))]
 impl Drop for Stream {
     fn drop(&mut self) {
+        if let Some(id) = self.interval.take() {
+            if let Some(window) = web_sys::window() {
+                let _ = window.clear_interval_with_handle(id);
+            }
+        }
         let _ = self.ctx.close();
     }
 }
@@ -816,32 +815,27 @@ fn buffer_time_step_secs(buffer_size_frames: usize, sample_rate: SampleRate) -> 
     buffer_size_frames as f64 / sample_rate as f64
 }
 
-/// Stagger the initial `setTimeout` kicks for the double-buffer pair so the two closures
-/// don't fire at the same instant on the first tick.
-fn schedule_initial_timeouts(
+/// Start the interval that drives the lookahead tick: every half a buffer, so the ring is
+/// refilled promptly while each tick stays cheap. Returns the interval id so it can be cleared.
+fn start_lookahead_interval(
     window: &web_sys::Window,
-    on_ended_closures: &[ClosureHandle],
+    tick: &ClosureHandle,
     buffer_size_frames: usize,
     sample_rate: SampleRate,
-) {
-    let time_step_secs = buffer_time_step_secs(buffer_size_frames, sample_rate);
-    let time_step_ms = ((time_step_secs * 1_000.0).ceil() as i32).max(1);
-    let mut offset_ms = INITIAL_TIMEOUT_MS;
-    for on_ended_closure in on_ended_closures {
-        window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                on_ended_closure
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unchecked_ref(),
-                offset_ms,
-            )
-            .unwrap();
-        offset_ms += time_step_ms;
-    }
+) -> i32 {
+    let step_ms = (buffer_time_step_secs(buffer_size_frames, sample_rate) * 500.0).ceil() as i32;
+    let step_ms = step_ms.clamp(4, 250);
+    window
+        .set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unchecked_ref(),
+            step_ms,
+        )
+        .unwrap()
 }
 
 #[cfg(target_feature = "atomics")]
