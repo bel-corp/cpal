@@ -115,12 +115,15 @@ const DEFAULT_BUFFER_SIZE: usize = 2048;
 
 /// How many buffers the lookahead scheduler keeps scheduled ahead of the audio clock. Audio
 /// renders on the page's main thread; when a frame of the page's own work delays a tick, the
-/// ring absorbs it and playback continues instead of dropping out.
-const LOOKAHEAD_BUFFERS: f64 = 3.0;
+/// ring absorbs it and playback continues instead of dropping out. Eight buffers (≈0.68 s at
+/// the web build's 4096-frame default) covers a main thread that only runs a few times a
+/// second, like a software-rendered page in a constrained tab.
+const LOOKAHEAD_BUFFERS: f64 = 8.0;
 
 /// The most buffers one tick may render, so catching up after a long stall (a background tab,
-/// a frozen page) shares the main thread with the page instead of starving it.
-const MAX_BUFFERS_PER_TICK: usize = 4;
+/// a frozen page) shares the main thread with the page instead of starving it. One tick can
+/// refill the whole ring.
+const MAX_BUFFERS_PER_TICK: usize = 8;
 
 impl Host {
     pub fn new() -> Result<Self, Error> {
@@ -443,6 +446,15 @@ impl DeviceTrait for Device {
                             // pipeline latency (baseLatency) plus two buffers of data.
                             if *cursor <= 0.0 {
                                 *cursor = now + base_latency_secs + 2.0 * buffer_time_step_secs;
+                            }
+                            // A late tick (the page's main thread stalled) must not schedule
+                            // behind the clock: a buffer whose whole lifetime already elapsed
+                            // ends the instant it starts and is never heard, and a cursor that
+                            // only repays what it can per tick falls permanently behind while
+                            // the clock keeps running. Jump to the next future slot — the
+                            // missed time is a dropout, not a backlog.
+                            if *cursor < now {
+                                *cursor = now + buffer_time_step_secs;
                             }
                             if *cursor >= target {
                                 break;
